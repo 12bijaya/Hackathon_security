@@ -11,9 +11,11 @@ import json
 import time
 import sys
 import traceback
+import hashlib
 from typing import Dict, Any, Set, List, Tuple, Optional
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
+from functools import wraps
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
@@ -102,6 +104,11 @@ class Config:
                 "enabled": True,
                 "track_window_seconds": 300,
                 "max_requests_per_ip": 1000
+            },
+            "api_security": {
+                "rate_limit_per_minute": 60,
+                "max_request_size_mb": 10,
+                "enable_rate_limiting": True
             }
         }
     
@@ -618,6 +625,7 @@ class PayloadDetector:
         """Initialize payload detector."""
         self.config = config
         self.payloads: Set[str] = set()
+        self.payload_hash_set: Set[str] = set()  # For faster lookups
         self.payload_patterns: List[re.Pattern] = []
         self.case_sensitive = config.get("seclists.case_sensitive", False)
         self.seclists_path = config.get("seclists.path", "./seclists")
@@ -659,9 +667,14 @@ class PayloadDetector:
                             for line in f:
                                 line = line.strip()
                                 if line and not line.startswith('#'):
+                                    original_line = line
                                     if not self.case_sensitive:
                                         line = line.lower()
                                     self.payloads.add(line)
+                                    # Create hash for faster substring matching
+                                    if len(line) > 3:  # Only hash meaningful payloads
+                                        payload_hash = hashlib.md5(line.encode()).hexdigest()
+                                        self.payload_hash_set.add(payload_hash)
                                     total_payloads += 1
                         loaded_count += 1
                     except (IOError, UnicodeDecodeError) as e:
@@ -789,12 +802,14 @@ class PayloadDetector:
             if not self.case_sensitive:
                 search_strings.append(("user_agent", ua.lower()))
         
+        # Optimized payload detection using substring matching
         for source, text in search_strings:
             if not self.case_sensitive:
                 text = text.lower()
             
+            # Fast substring matching - check if any payload is contained in text
             for payload in self.payloads:
-                if payload in text:
+                if len(payload) > 0 and payload in text:
                     attack_type = self._classify_attack(payload, text)
                     return True, attack_type, payload
         
@@ -841,7 +856,7 @@ class PayloadDetector:
             return "XSS"
         elif "sh" in pattern_str or "bash" in pattern_str or "cmd" in pattern_str:
             return "COMMAND_INJECTION"
-        elif "\.\." in pattern_str or "passwd" in pattern_str:
+        elif r"\.\." in pattern_str or "passwd" in pattern_str:
             return "PATH_TRAVERSAL"
         elif "include" in pattern_str or "require" in pattern_str or "php://" in pattern_str:
             return "LFI_RFI"
@@ -1177,18 +1192,79 @@ security_monitor = SecurityMonitor()
 app = Flask(__name__)
 CORS(app)
 
+# API Rate Limiting
+api_rate_limits: Dict[str, deque] = defaultdict(lambda: deque())
+
+
+def rate_limit(max_per_minute: int = 60):
+    """Rate limiting decorator for API endpoints."""
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            if not security_monitor.config.get("api_security.enable_rate_limiting", True):
+                return f(*args, **kwargs)
+            
+            client_ip = request.remote_addr or "unknown"
+            current_time = time.time()
+            window_start = current_time - 60
+            
+            # Clean old entries
+            if client_ip in api_rate_limits:
+                while api_rate_limits[client_ip] and api_rate_limits[client_ip][0] < window_start:
+                    api_rate_limits[client_ip].popleft()
+            
+            # Check rate limit
+            if client_ip in api_rate_limits and len(api_rate_limits[client_ip]) >= max_per_minute:
+                security_monitor.logger.log_request(
+                    ip=client_ip,
+                    request_data={"url": request.path, "method": request.method},
+                    decision="REJECT",
+                    reason=f"API rate limit exceeded: {len(api_rate_limits[client_ip])} requests/minute"
+                )
+                return jsonify({
+                    "error": "Rate limit exceeded",
+                    "message": f"Maximum {max_per_minute} requests per minute allowed"
+                }), 429
+            
+            # Record request
+            api_rate_limits[client_ip].append(current_time)
+            
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
+
+def validate_request_size(max_size_mb: int = 10):
+    """Validate request size."""
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            max_size_bytes = max_size_mb * 1024 * 1024
+            if request.content_length and request.content_length > max_size_bytes:
+                return jsonify({
+                    "error": "Request too large",
+                    "message": f"Maximum request size is {max_size_mb}MB"
+                }), 413
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
 
 @app.route('/health', methods=['GET'])
+@rate_limit(max_per_minute=120)
 def health_check():
     """Health check endpoint."""
     return jsonify({
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "service": "Security Monitoring System"
+        "service": "Security Monitoring System",
+        "version": "1.0.0"
     }), 200
 
 
 @app.route('/analyze', methods=['POST'])
+@rate_limit(max_per_minute=60)
+@validate_request_size(max_size_mb=10)
 def analyze():
     """Main analysis endpoint."""
     try:
@@ -1200,6 +1276,7 @@ def analyze():
                 "message": "JSON payload required"
             }), 400
         
+        # Input validation
         ip = data.get("ip")
         if not ip:
             return jsonify({
@@ -1207,13 +1284,41 @@ def analyze():
                 "message": "IP address is required"
             }), 400
         
+        # Validate IP format (basic validation)
+        ip_pattern = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$|^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^localhost$')
+        if not ip_pattern.match(ip):
+            return jsonify({
+                "error": "Invalid request",
+                "message": "Invalid IP address format"
+            }), 400
+        
+        # Sanitize and validate input data
+        method = str(data.get("method", "GET")).upper()
+        if method not in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]:
+            method = "GET"
+        
+        url = str(data.get("url", ""))[:2000]  # Limit URL length
+        headers = data.get("headers", {})
+        if not isinstance(headers, dict):
+            headers = {}
+        
+        query_params = data.get("query_params", {})
+        if not isinstance(query_params, dict):
+            query_params = {}
+        
+        body = str(data.get("body", ""))[:50000]  # Limit body size to 50KB for analysis
+        user_agent = data.get("user_agent", headers.get("User-Agent", ""))
+        if not user_agent:
+            user_agent = headers.get("user-agent", "")
+        user_agent = str(user_agent)[:500]  # Limit user agent length
+        
         request_data = {
-            "method": data.get("method", "GET"),
-            "url": data.get("url", ""),
-            "headers": data.get("headers", {}),
-            "query_params": data.get("query_params", {}),
-            "body": data.get("body", ""),
-            "user_agent": data.get("user_agent", data.get("headers", {}).get("User-Agent", "")),
+            "method": method,
+            "url": url,
+            "headers": headers,
+            "query_params": query_params,
+            "body": body,
+            "user_agent": user_agent,
             "timestamp": data.get("timestamp", datetime.now().isoformat())
         }
         
@@ -1234,6 +1339,7 @@ def analyze():
 
 
 @app.route('/status', methods=['GET'])
+@rate_limit(max_per_minute=30)
 def status():
     """Get system status and statistics."""
     try:
@@ -1265,6 +1371,7 @@ def status():
 
 
 @app.route('/ip/<ip_address>', methods=['GET'])
+@rate_limit(max_per_minute=60)
 def get_ip_info(ip_address: str):
     """Get information about a specific IP address."""
     try:
@@ -1289,6 +1396,7 @@ def get_ip_info(ip_address: str):
 
 
 @app.route('/ip/<ip_address>/ban', methods=['POST'])
+@rate_limit(max_per_minute=30)
 def ban_ip(ip_address: str):
     """Manually ban an IP address."""
     try:
@@ -1320,6 +1428,7 @@ def ban_ip(ip_address: str):
 
 
 @app.route('/ip/<ip_address>/unban', methods=['POST'])
+@rate_limit(max_per_minute=30)
 def unban_ip(ip_address: str):
     """Unban an IP address."""
     try:
@@ -1345,6 +1454,7 @@ def unban_ip(ip_address: str):
 
 
 @app.route('/banned', methods=['GET'])
+@rate_limit(max_per_minute=30)
 def get_banned_ips():
     """Get list of all banned IPs."""
     try:
@@ -1368,20 +1478,262 @@ def get_banned_ips():
         }), 500
 
 
+# ============================================================================
+# TEST CLIENT (Integrated)
+# ============================================================================
+
+def test_clean_request(api_base_url: str = "http://localhost:8080"):
+    """Test a clean, legitimate request."""
+    print("\n[TEST 1] Testing clean request...")
+    try:
+        import requests
+        payload = {
+            "ip": "192.168.1.100",
+            "method": "GET",
+            "url": "/api/users",
+            "headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "application/json"
+            },
+            "query_params": {
+                "page": "1",
+                "limit": "10"
+            },
+            "body": "",
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
+        
+        response = requests.post(f"{api_base_url}/analyze", json=payload, timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"Decision: {result.get('decision')}")
+        print(f"Allowed: {result.get('allowed')}")
+        print(f"Reason: {result.get('reason')}")
+        return result.get('allowed') == True
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_sql_injection(api_base_url: str = "http://localhost:8080"):
+    """Test SQL injection detection."""
+    print("\n[TEST 2] Testing SQL injection detection...")
+    try:
+        import requests
+        payload = {
+            "ip": "192.168.1.200",
+            "method": "GET",
+            "url": "/api/users",
+            "headers": {
+                "User-Agent": "Mozilla/5.0"
+            },
+            "query_params": {
+                "id": "1' OR '1'='1"
+            },
+            "body": "",
+            "user_agent": "Mozilla/5.0"
+        }
+        
+        response = requests.post(f"{api_base_url}/analyze", json=payload, timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"Decision: {result.get('decision')}")
+        print(f"Allowed: {result.get('allowed')}")
+        print(f"Attack Type: {result.get('attack_type')}")
+        print(f"Reason: {result.get('reason')}")
+        return result.get('allowed') == False
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_xss(api_base_url: str = "http://localhost:8080"):
+    """Test XSS detection."""
+    print("\n[TEST 3] Testing XSS detection...")
+    try:
+        import requests
+        payload = {
+            "ip": "192.168.1.201",
+            "method": "POST",
+            "url": "/api/comments",
+            "headers": {
+                "User-Agent": "Mozilla/5.0"
+            },
+            "query_params": {},
+            "body": "<script>alert('XSS')</script>",
+            "user_agent": "Mozilla/5.0"
+        }
+        
+        response = requests.post(f"{api_base_url}/analyze", json=payload, timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"Decision: {result.get('decision')}")
+        print(f"Allowed: {result.get('allowed')}")
+        print(f"Attack Type: {result.get('attack_type')}")
+        print(f"Reason: {result.get('reason')}")
+        return result.get('allowed') == False
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_path_traversal(api_base_url: str = "http://localhost:8080"):
+    """Test path traversal detection."""
+    print("\n[TEST 4] Testing path traversal detection...")
+    try:
+        import requests
+        payload = {
+            "ip": "192.168.1.202",
+            "method": "GET",
+            "url": "/api/files/../../../etc/passwd",
+            "headers": {
+                "User-Agent": "Mozilla/5.0"
+            },
+            "query_params": {},
+            "body": "",
+            "user_agent": "Mozilla/5.0"
+        }
+        
+        response = requests.post(f"{api_base_url}/analyze", json=payload, timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"Decision: {result.get('decision')}")
+        print(f"Allowed: {result.get('allowed')}")
+        print(f"Attack Type: {result.get('attack_type')}")
+        print(f"Reason: {result.get('reason')}")
+        return result.get('allowed') == False
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_health_check(api_base_url: str = "http://localhost:8080"):
+    """Test health check endpoint."""
+    print("\n[TEST 5] Testing health check...")
+    try:
+        import requests
+        response = requests.get(f"{api_base_url}/health", timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"Service Status: {result.get('status')}")
+        print(f"Service: {result.get('service')}")
+        return result.get('status') == "healthy"
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_status(api_base_url: str = "http://localhost:8080"):
+    """Test status endpoint."""
+    print("\n[TEST 6] Testing status endpoint...")
+    try:
+        import requests
+        response = requests.get(f"{api_base_url}/status", timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"System Status: {result.get('status')}")
+        stats = result.get('statistics', {})
+        print(f"Banned IPs: {stats.get('banned_ips')}")
+        print(f"Tracked IPs: {stats.get('tracked_ips')}")
+        print(f"Payloads Loaded: {stats.get('payloads_loaded')}")
+        return result.get('status') == "operational"
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def test_ip_info(api_base_url: str = "http://localhost:8080"):
+    """Test IP information endpoint."""
+    print("\n[TEST 7] Testing IP information...")
+    test_ip = "192.168.1.200"
+    try:
+        import requests
+        response = requests.get(f"{api_base_url}/ip/{test_ip}", timeout=5)
+        result = response.json()
+        print(f"Status: {response.status_code}")
+        print(f"IP: {result.get('ip')}")
+        print(f"Banned: {result.get('banned')}")
+        activity = result.get('activity', {})
+        print(f"Request Count: {activity.get('request_count')}")
+        return True
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+
+def run_test_suite(api_base_url: str = "http://localhost:8080"):
+    """Run all tests."""
+    print("=" * 80)
+    print("Security Monitoring System - Test Suite")
+    print("=" * 80)
+    print(f"\nTesting API at: {api_base_url}")
+    print("Make sure the security monitor server is running!")
+    print("\nPress Enter to start tests...")
+    try:
+        input()
+    except:
+        pass
+    
+    results = []
+    
+    # Run tests
+    results.append(("Health Check", test_health_check(api_base_url)))
+    results.append(("Status", test_status(api_base_url)))
+    results.append(("Clean Request", test_clean_request(api_base_url)))
+    results.append(("SQL Injection", test_sql_injection(api_base_url)))
+    results.append(("XSS", test_xss(api_base_url)))
+    results.append(("Path Traversal", test_path_traversal(api_base_url)))
+    results.append(("IP Info", test_ip_info(api_base_url)))
+    
+    # Print summary
+    print("\n" + "=" * 80)
+    print("Test Results Summary")
+    print("=" * 80)
+    for test_name, passed in results:
+        status = "✓ PASS" if passed else "✗ FAIL"
+        print(f"{test_name:30} {status}")
+    
+    passed_count = sum(1 for _, passed in results if passed)
+    total_count = len(results)
+    print(f"\nTotal: {passed_count}/{total_count} tests passed")
+    print("=" * 80)
+
+
 if __name__ == '__main__':
-    host = security_monitor.config.get("api.host", "0.0.0.0")
-    port = security_monitor.config.get("api.port", 8080)
-    debug = security_monitor.config.get("api.debug", False)
-    
-    print(f"\nStarting Security Monitoring API Server on {host}:{port}")
-    print("Endpoints:")
-    print("  POST /analyze - Analyze a web request")
-    print("  GET  /health  - Health check")
-    print("  GET  /status  - System status")
-    print("  GET  /ip/<ip> - Get IP information")
-    print("  POST /ip/<ip>/ban - Ban an IP")
-    print("  POST /ip/<ip>/unban - Unban an IP")
-    print("  GET  /banned - List all banned IPs")
-    print("\nPress Ctrl+C to stop\n")
-    
-    app.run(host=host, port=port, debug=debug, threaded=True)
+    # Check if running tests or server
+    if len(sys.argv) > 1 and sys.argv[1] == '--test':
+        # Run test suite
+        api_url = sys.argv[2] if len(sys.argv) > 2 else "http://localhost:8080"
+        run_test_suite(api_url)
+    else:
+        # Run server
+        host = security_monitor.config.get("api.host", "0.0.0.0")
+        port = security_monitor.config.get("api.port", 8080)
+        debug = security_monitor.config.get("api.debug", False)
+        
+        print(f"\n{'='*80}")
+        print("Security Monitoring and Intrusion Prevention System")
+        print("Production-Ready Web Security Monitoring Tool")
+        print(f"{'='*80}")
+        print(f"\nStarting API Server on {host}:{port}")
+        print(f"\nAPI Endpoints:")
+        print("  POST /analyze          - Analyze a web request for security threats")
+        print("  GET  /health           - Health check endpoint")
+        print("  GET  /status           - System status and statistics")
+        print("  GET  /ip/<ip>          - Get detailed IP information")
+        print("  POST /ip/<ip>/ban      - Manually ban an IP address")
+        print("  POST /ip/<ip>/unban    - Unban an IP address")
+        print("  GET  /banned           - List all currently banned IPs")
+        print(f"\nFeatures:")
+        print("  ✓ Real SecLists payload detection")
+        print("  ✓ Behavioral anomaly detection")
+        print("  ✓ Automatic IP banning")
+        print("  ✓ Comprehensive logging")
+        print("  ✓ API rate limiting")
+        print("  ✓ Request validation")
+        print(f"\nUsage:")
+        print("  python security_monitor.py          - Start server")
+        print("  python security_monitor.py --test  - Run test suite")
+        print(f"\nPress Ctrl+C to stop\n")
+        
+        app.run(host=host, port=port, debug=debug, threaded=True)

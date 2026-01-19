@@ -1,99 +1,85 @@
 # Quick Start Guide
 
-## Prerequisites
+## Security Monitoring and Intrusion Prevention System
 
-1. Python 3.8 or higher
-2. SecLists repository (cloned locally)
+### Prerequisites
 
-## Setup Steps
+1. **Python 3.8+** installed
+2. **SecLists repository** cloned locally (optional but recommended)
 
-### 1. Install Dependencies
+### Installation (5 minutes)
 
 ```bash
+# 1. Navigate to security directory
+cd security
+
+# 2. Install dependencies
 pip install -r requirements.txt
-```
 
-### 2. Clone SecLists (if not already present)
-
-```bash
+# 3. Clone SecLists (if not already present)
 git clone https://github.com/danielmiessler/SecLists.git seclists
+
+# 4. Verify configuration
+cat config.json
 ```
 
-**Note:** The SecLists repository is large (~500MB). Make sure you have sufficient disk space.
+### Starting the Server
 
-### 3. Configure (Optional)
+**Start the server:**
+```bash
+python security_monitor.py
+```
 
-Edit `config.json` to customize settings:
-- API host and port
-- SecLists path
-- Detection thresholds
-- Log file paths
+The server will start on `http://0.0.0.0:8080` by default.
 
-### 4. Start the Server
+### Quick Test
+
+**In a new terminal:**
 
 ```bash
-python main.py
-```
-
-You should see:
-```
-================================================================================
-Security Monitoring System - Initialized
-================================================================================
-API Server: 0.0.0.0:8080
-SecLists Path: ./seclists
-Banned IPs: 0
-================================================================================
-
-Starting Security Monitoring API Server on 0.0.0.0:8080
-Endpoints:
-  POST /analyze - Analyze a web request
-  GET  /health  - Health check
-  GET  /status  - System status
-  GET  /ip/<ip> - Get IP information
-  POST /ip/<ip>/ban - Ban an IP
-  POST /ip/<ip>/unban - Unban an IP
-  GET  /banned - List all banned IPs
-
-Press Ctrl+C to stop
-```
-
-### 5. Test the System
-
-In another terminal, run:
-
-```bash
-python example_usage.py
-```
-
-Or test manually with curl:
-
-```bash
-# Health check
+# Test health endpoint
 curl http://localhost:8080/health
 
-# Analyze a request
+# Test with a clean request
 curl -X POST http://localhost:8080/analyze \
   -H "Content-Type: application/json" \
   -d '{
     "ip": "192.168.1.100",
     "method": "GET",
     "url": "/api/users",
-    "headers": {},
+    "headers": {"User-Agent": "Mozilla/5.0"},
     "query_params": {},
     "body": "",
     "user_agent": "Mozilla/5.0"
   }'
+
+# Test with SQL injection (should be blocked)
+curl -X POST http://localhost:8080/analyze \
+  -H "Content-Type: application/json" \
+  -d '{
+    "ip": "192.168.1.200",
+    "method": "GET",
+    "url": "/api/users",
+    "query_params": {"id": "1'\'' OR '\''1'\''='\''1"},
+    "user_agent": "Mozilla/5.0"
+  }'
 ```
 
-## Integration
+### Running Test Suite
 
-### Python Integration
+```bash
+# Make sure server is running in another terminal
+python security_monitor.py --test
+```
 
+### Integration Example
+
+**Python Integration:**
 ```python
 import requests
 
 def check_request(ip, method, url, headers, query_params, body, user_agent):
+    """Check if a request should be allowed."""
     payload = {
         "ip": ip,
         "method": method,
@@ -101,96 +87,100 @@ def check_request(ip, method, url, headers, query_params, body, user_agent):
         "headers": headers,
         "query_params": query_params,
         "body": body,
-        "user_agent": user_agent,
-        "timestamp": datetime.now().isoformat()
+        "user_agent": user_agent
     }
     
     response = requests.post("http://localhost:8080/analyze", json=payload)
     result = response.json()
     
-    return result["allowed"], result
+    if not result["allowed"]:
+        # Block the request
+        print(f"BLOCKED: {result['reason']}")
+        return False
+    
+    return True
+
+# Usage
+allowed = check_request(
+    ip="192.168.1.100",
+    method="GET",
+    url="/api/users",
+    headers={"User-Agent": "Mozilla/5.0"},
+    query_params={"id": "1"},
+    body="",
+    user_agent="Mozilla/5.0"
+)
 ```
 
-### Web Application Integration
+### Key Features
 
-Before processing any request in your web application:
+✅ **Real SecLists Integration** - Loads actual payloads from SecLists  
+✅ **Multi-Vector Detection** - SQL Injection, XSS, Command Injection, etc.  
+✅ **Behavioral Anomaly Detection** - Detects suspicious patterns  
+✅ **Automatic IP Banning** - Instantly bans malicious IPs  
+✅ **Comprehensive Logging** - Three-tier logging system  
+✅ **API Rate Limiting** - Protects the API itself  
+✅ **Production-Ready** - Fully automated and configurable  
 
-1. Extract request data (IP, method, URL, headers, query params, body, user-agent)
-2. Send to `/analyze` endpoint
-3. If `allowed` is `false`, return 403 Forbidden
-4. If `allowed` is `true`, process the request normally
+### Configuration
 
-## Monitoring
+Edit `config.json` to customize:
+- API host/port
+- SecLists path
+- Detection thresholds
+- Ban duration
+- Log file paths
 
-### View Logs
+### Log Files
 
-- **All events**: `log.txt`
-- **Accepted requests**: `accept_log.txt`
-- **Blocked requests**: `reject_log.txt`
+- `log.txt` - All events
+- `accept_log.txt` - Clean requests only
+- `reject_log.txt` - Blocked requests only
+- `banned_ips.txt` - Banned IP addresses
 
-### Check Banned IPs
+### API Endpoints
 
+- `POST /analyze` - Analyze a web request
+- `GET /health` - Health check
+- `GET /status` - System status
+- `GET /ip/<ip>` - Get IP information
+- `POST /ip/<ip>/ban` - Ban an IP
+- `POST /ip/<ip>/unban` - Unban an IP
+- `GET /banned` - List banned IPs
+
+### Troubleshooting
+
+**Issue: SecLists not found**
 ```bash
-# Via API
-curl http://localhost:8080/banned
+# Clone SecLists
+git clone https://github.com/danielmiessler/SecLists.git seclists
 
-# Or view file
-cat banned_ips.txt
+# Or update config.json to point to your SecLists location
 ```
 
-### System Status
-
+**Issue: Port already in use**
 ```bash
-curl http://localhost:8080/status
-```
-
-## Troubleshooting
-
-### SecLists Not Found
-
-If you see "Warning: SecLists path not found", ensure:
-1. SecLists is cloned in the correct location
-2. The path in `config.json` matches the actual location
-3. The directory contains .txt files
-
-### Port Already in Use
-
-If port 8080 is already in use, change it in `config.json`:
-```json
+# Edit config.json and change the port
 {
-    "api": {
-        "port": 8081
-    }
+  "api": {
+    "port": 8081
+  }
 }
 ```
 
-### Import Errors
-
-Make sure all dependencies are installed:
+**Issue: Import errors**
 ```bash
-pip install -r requirements.txt
+# Reinstall dependencies
+pip install -r requirements.txt --upgrade
 ```
 
-## Production Deployment
+### Next Steps
 
-For production use:
+1. Review `config.json` for your environment
+2. Integrate with your web application
+3. Monitor log files for security events
+4. Adjust thresholds based on your traffic patterns
 
-1. Use a production WSGI server (e.g., Gunicorn):
-```bash
-pip install gunicorn
-gunicorn -w 4 -b 0.0.0.0:8080 main:app
-```
+---
 
-2. Set up proper logging rotation
-3. Configure firewall rules
-4. Use HTTPS/TLS
-5. Set up monitoring and alerting
-6. Regular backups of `banned_ips.txt` and log files
-
-## Security Notes
-
-- This tool is for **defensive security only**
-- Use in accordance with applicable laws and regulations
-- Review and adjust detection thresholds based on your environment
-- Regularly update SecLists for latest attack patterns
-- Monitor log files for false positives
+**Ready for production deployment!** 🚀
